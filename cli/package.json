@@ -50,6 +50,7 @@
 		"@aws-sdk/credential-providers": "^3.1161.0",
 		"@azure/identity": "^4.14.1",
 		"@clack/prompts": "^0.11.0",
+		"@duckdb/duckdb-wasm": "1.32.0",
 		"@duckdb/node-api": "1.5.6-r.2",
 		"@clickhouse/client": "^1.11.0",
 		"@databricks/sql": "^1.16.0",
