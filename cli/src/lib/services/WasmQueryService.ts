@@ -72,13 +72,23 @@ function arrowTypeToJsType(arrowType: string): Column['jsType'] {
 
 function arrowTableToRows(table: ArrowTable, columns: Column[]): AnyRowType[] {
 	const children = columns.map((c) => table.getChild(c.name));
+	// DuckDB 2.0's castBigIntToDouble no longer covers HUGEINT (e.g. sum() of an
+	// INTEGER column): it arrives as Decimal(38, 0), whose values are big-number
+	// objects. Convert them from their unscaled integer string.
+	const decimalScales = table.schema.fields.map((f) =>
+		/^decimal/i.test(f.type.toString())
+			? ((f.type as unknown as { scale?: number }).scale ?? 0)
+			: undefined
+	);
 	const rows: AnyRowType[] = new Array(table.numRows);
 	for (let i = 0; i < table.numRows; i++) {
 		const row: AnyRowType = {};
 		columns.forEach((col, j) => {
 			let value = children[j]?.get(i) ?? null;
+			const scale = decimalScales[j];
+			if (scale !== undefined && value !== null) value = Number(String(value)) / 10 ** scale;
 			// Arrow returns dates/timestamps as epoch milliseconds.
-			if (col.jsType === 'date' && typeof value === 'number') value = new Date(value);
+			else if (col.jsType === 'date' && typeof value === 'number') value = new Date(value);
 			else if (value !== null && typeof value === 'object' && !(value instanceof Date))
 				value = JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? Number(v) : v)));
 			row[col.name] = value as AnyRowType[string];
