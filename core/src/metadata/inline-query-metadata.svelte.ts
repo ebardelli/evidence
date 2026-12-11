@@ -1,7 +1,7 @@
 import { getContext, setContext } from 'svelte';
 import { Metadata } from './Metadata.svelte';
 import { InlineQueries } from '../user-components/common/inline-queries';
-import type { IColumnMetadata } from './metadata';
+import { arrowToJsType, type IColumnMetadata } from './metadata';
 import { TableMetadata } from './TableMetadata.svelte';
 import { getClickHouseToJsType } from '../user-components/common/typeConversions';
 import type { AnyRowType, QueryService } from '../user-components/interfaces/query-service';
@@ -148,6 +148,23 @@ export class InlineQueryMetadata extends Metadata {
 
 			let columns: Record<string, IColumnMetadata>;
 
+			// QEv3 answers from the plan without touching the warehouse; if it can't decide, describe as before.
+			const planned = queryService.plan ? await queryService.plan(queryToDescribe) : undefined;
+			if (planned?.kind === 'error') {
+				this.addTable(queryName, {}, planned.message);
+				this.activeQueries.set(queryName, queryToDescribe);
+				return;
+			}
+			if (planned?.kind === 'columns') {
+				columns = {};
+				for (const c of planned.columns) {
+					columns[c.name] = { name: c.name, type: c.arrowType, jsType: arrowToJsType(c.arrowType) };
+				}
+				this.addTable(queryName, columns);
+				this.activeQueries.set(queryName, queryToDescribe);
+				return;
+			}
+
 			if (
 				dialectName === 'snowflake' ||
 				dialectName === 'bigquery' ||
@@ -287,6 +304,10 @@ export class InlineQueryMetadata extends Metadata {
 export const setInlineQueryMetadataContext = (metadata: InlineQueryMetadata) => {
 	setContext(INLINE_QUERY_METADATA_CONTEXT_KEY, metadata);
 };
+
+/** Hosts without inline-query metadata (embedded previews, tests) get `undefined` instead of a throw. */
+export const tryGetInlineQueryMetadata = (): InlineQueryMetadata | undefined =>
+	getContext<InlineQueryMetadata | undefined>(INLINE_QUERY_METADATA_CONTEXT_KEY);
 
 export const getInlineQueryMetadataContext = (): InlineQueryMetadata => {
 	const context = getContext<InlineQueryMetadata | undefined>(INLINE_QUERY_METADATA_CONTEXT_KEY);

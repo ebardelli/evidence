@@ -10,10 +10,7 @@
 	import type { ECharts as EChartsInstance } from 'echarts';
 	import { cn } from '../../../shadcn/utils';
 	import { getDefaultConnection } from '../../../QueryService.context';
-	import type { SQLProps } from '../../common/sql-options';
-	import { extractSQLProps } from '../../common/sql-options';
 	import { processColumnExpression } from '../../common/sql-expression-utils';
-	import { buildHeatmapSQLConfig } from './build-heatmap-sql';
 	import { getDefaultFormatForDateGrain } from '../../common/date-options';
 	import { getQueryInfoContext } from '../../../query-info-context.svelte';
 	import { getRepeatContext } from '../repeat/repeat-context';
@@ -24,6 +21,9 @@
 	import { getInlineQueriesContext } from '../../common/inline-queries';
 	import { VariableProcessor } from '../../../filter-variables/VariableProcessor';
 	import { createResolvers } from '../../common/use-variable-processing';
+	import { stableQueries, componentSqlEnv } from '../../component-sql';
+	import { heatmapSql, resolveHeatmapSqlInputs } from './sql';
+	import type { SQLProps, SQLQueryConfig } from '../../common/sql-options';
 	import { getProjectSettingsContext } from '../../../project-settings.context';
 	import { getAutoRefreshContext } from '../../../auto-refresh.context.svelte';
 	import { mergeEchartsOptions } from '../../common/echarts-options-attributes';
@@ -31,15 +31,22 @@
 	import { getThemeContext } from '../../../theme/theme.context.svelte';
 	import { getPageSettingsContext } from '../../../page-settings.context';
 	import {
-		resolveTooltipFields,
 		extractTooltipExtras,
 		escapeHtml,
-		renderTooltipExtras,
-		type TooltipField
+		renderTooltipExtras
 	} from '../../common/tooltip-fields';
 	import { resolveDeprecatedAttribute } from '../../common/resolve-deprecated-attribute';
-	import { resolveMetric, applyMetricDimension } from '../../../metrics/resolve-metric';
 	import { getMetricsCatalogContext } from '../../../metrics/metrics-catalog';
+	import {
+		createCrossFilterBinding,
+		isMultiSelectEvent,
+		withCrossFilterProps
+	} from '../../../cross-filter/cross-filter-binding.svelte';
+	import {
+		crossFilterDimOpacity,
+		fadeCrossFilterHighlight
+	} from '../echarts/cross-filter-highlight';
+	import type { ECElementEvent } from 'echarts';
 
 	const localeContext = getLocaleContext();
 	const formatValue = $derived(localeContext.formatValue);
@@ -57,7 +64,6 @@
 	const props: Props = $props();
 	const height = $derived(props.height);
 	const value_fmt = $derived(props.value_fmt);
-	const filterIds = $derived(props.filters);
 	const x_fmt = $derived(props.x_fmt);
 	const y_fmt = $derived(props.y_fmt);
 	const x_sort = $derived(props.x_sort);
@@ -86,15 +92,6 @@
 
 	const hasValidationErrors = $derived(hasBlockingErrors());
 
-	// Extract SQL props in a centralized way
-	const {
-		where: rawWhere,
-		having,
-		limit,
-		order,
-		qualify
-	} = $derived.by(() => extractSQLProps(props));
-
 	const connection = getDefaultConnection();
 	const repeatFilters = getRepeatContext()?.filters;
 	const pageFilters = getPageFiltersContext();
@@ -112,23 +109,25 @@
 		return new VariableProcessor(filterContexts, inlineQueries);
 	});
 
-	// 2. Create resolvers (same API as Model classes)
-	const { resolveText, resolveColumn, resolveSql, resolveBoolean } = $derived(
-		createResolvers(variableProcessor)
-	);
-
-	// 3. Resolve props using appropriate resolver for each type
-	// `metric="revenue"` supplies base + aggregate SQL + format; the component
-	// keeps supplying x + y.
 	const metricsCatalog = getMetricsCatalogContext();
-	const resolvedMetric = $derived(resolveText(props.metric));
-	const metricCompiled = $derived(
-		resolveMetric(metricsCatalog, resolvedMetric, connection.dialect)
+	const env = $derived(
+		componentSqlEnv({
+			variableProcessor: variableProcessor,
+			dialect: connection.dialect,
+			metricsCatalog,
+			projectSettings: getProjectSettings(),
+			filterContexts: [repeatFilters, pageFilters],
+			inlineQueries
+		})
 	);
-	const resolvedTableName = $derived(metricCompiled?.base ?? resolveText(props.data));
-	const resolvedX = $derived(applyMetricDimension(metricCompiled, resolveColumn(props.x)));
-	const resolvedY = $derived(applyMetricDimension(metricCompiled, resolveColumn(props.y)));
-	const resolvedValue = $derived(metricCompiled?.valueExpression ?? resolveColumn(props.value));
+	const { resolveText, resolveBoolean } = $derived(env.resolvers);
+
+	const sqlInputs = $derived(resolveHeatmapSqlInputs(props, env));
+
+	const metricCompiled = $derived(sqlInputs.metricCompiled);
+	const resolvedX = $derived(sqlInputs.x);
+	const resolvedY = $derived(sqlInputs.y);
+	const resolvedValue = $derived(sqlInputs.value);
 	const x_axis_title = $derived(resolveText(props.x_axis_title) ?? '');
 	const y_axis_title = $derived(resolveText(props.y_axis_title) ?? '');
 	const title = $derived(resolveText(props.title) ?? '');
@@ -136,9 +135,8 @@
 	const info = $derived(resolveText(props.info) ?? '');
 	const info_link = $derived(resolveText(props.info_link) ?? '');
 	const info_link_title = $derived(resolveText(props.info_link_title) ?? '');
-	const where = $derived(resolveSql(props.where) ?? rawWhere);
-	const x_date_grain = $derived(resolveText(props.x_date_grain) ?? props.x_date_grain);
-	const y_date_grain = $derived(resolveText(props.y_date_grain) ?? props.y_date_grain);
+	const x_date_grain = $derived(sqlInputs.x_date_grain);
+	const y_date_grain = $derived(sqlInputs.y_date_grain);
 	const effectiveValueFmt = $derived(
 		resolveText(props.value_fmt) ??
 			value_fmt ??
@@ -148,14 +146,7 @@
 	// Apply default format for date grains (like day of week, month of year, etc.)
 	const effectiveXFmt = $derived(x_fmt ?? getDefaultFormatForDateGrain(x_date_grain));
 	const effectiveYFmt = $derived(y_fmt ?? getDefaultFormatForDateGrain(y_date_grain));
-	// Process entire date_range object - recursively handles date and range properties
-	const resolvedDateRange = $derived(resolveText(props.date_range) ?? props.date_range);
-	const resolvedTooltipFields = $derived(
-		resolveText(props.tooltip_fields) as TooltipField[] | undefined
-	);
-	const processedTooltip = $derived(
-		resolveTooltipFields(resolvedTooltipFields, connection.dialect)
-	);
+	const processedTooltip = $derived(sqlInputs.tooltip);
 	const legend = $derived(resolveBoolean(props.legend));
 	const borders = $derived(resolveBoolean(props.borders) ?? true);
 
@@ -196,31 +187,43 @@
 	const yColumn = $derived(yProcessed.alias);
 	const valueColumn = $derived(valueProcessed.alias);
 
-	const queryConfig = $derived.by(() => {
-		if (hasValidationErrors) {
-			return;
-		}
-		if (!resolvedTableName || !resolvedValue) return;
-
-		return buildHeatmapSQLConfig({
-			data: resolvedTableName,
-			x: resolvedX,
-			y: resolvedY,
-			value: resolvedValue,
-			x_date_grain: x_date_grain,
-			y_date_grain: y_date_grain,
-			filters: filterIds,
-			where,
-			date_range: resolvedDateRange,
-			having,
-			qualify,
-			order,
-			limit,
-			firstDayOfWeek: projectSettings.first_day_of_week,
-			dialect: connection.dialect,
-			tooltipFieldColumns: processedTooltip.columns
-		});
+	const crossFilter = createCrossFilterBinding({
+		enabled: () => props.cross_filter,
+		selectColumns: () => props.cross_filter_columns,
+		data: () => sqlInputs.tableName,
+		connection: () => connection,
+		columns: () =>
+			resolvedX && resolvedY
+				? [
+						{ alias: xProcessed.alias, sql: xProcessed.sqlWithoutAlias },
+						{ alias: yProcessed.alias, sql: yProcessed.sqlWithoutAlias }
+					]
+				: [],
+		resultColumns: () => query.result?.columns
 	});
+	$effect(() => crossFilter.register());
+
+	function handleSeriesClick(params: ECElementEvent) {
+		const row = heatmapData.rows[params.dataIndex];
+		if (!row) return;
+		crossFilter.toggle(row as Record<string, unknown>, {
+			multi: isMultiSelectEvent(params.event?.event)
+		});
+	}
+
+	function handleBlankClick() {
+		if (crossFilter.hasPeerSelection) crossFilter.clear();
+	}
+
+	const keepStable = stableQueries<SQLQueryConfig>();
+	const queries = $derived(
+		keepStable(
+			hasValidationErrors
+				? []
+				: heatmapSql.queries(withCrossFilterProps(props, crossFilter), env, undefined)
+		)
+	);
+	const queryConfig = $derived(queries.find((q) => q.role === 'data')?.config);
 	const autoRefreshCtx = getAutoRefreshContext();
 	const query = new Query(
 		() => queryConfig,
@@ -270,7 +273,7 @@
 	// Transform data for ECharts heatmap with sorting capabilities
 	const heatmapData = $derived.by(() => {
 		if (!data || data.length === 0) {
-			return { data: [], xCategories: [], yCategories: [], minValue: 0, maxValue: 0 };
+			return { data: [], rows: [], xCategories: [], yCategories: [], minValue: 0, maxValue: 0 };
 		}
 
 		// Raw unique categories (preserve extraction order)
@@ -313,24 +316,40 @@
 		// formatter can render the extra rows without a second lookup.
 		const fields = processedTooltip.fields;
 		const hasExtras = fields.length > 0;
+		const dimUnselected = crossFilter.hasPeerSelection;
 		type HeatmapPoint =
 			| [number, number, number]
-			| { value: [number, number, number]; extras?: Record<string, unknown> };
-		const transformedData: HeatmapPoint[] = data.map((row: DataPoint) => {
+			| {
+					value: [number, number, number];
+					extras?: Record<string, unknown>;
+					itemStyle?: { opacity: number };
+			  };
+		const points = data.map((row: DataPoint) => {
 			const xIndex = xCategories.indexOf(String(row[xColumn]));
 			const yIndex = yCategories.indexOf(String(row[yColumn]));
 			const val = Number(row[valueColumn]) || 0;
 			const tuple: [number, number, number] = [xIndex, yIndex, val];
-			if (!hasExtras) return tuple;
-			return { value: tuple, extras: extractTooltipExtras(row, fields) };
+			const dimmed = dimUnselected && !crossFilter.isSelected(row as Record<string, unknown>);
+			const point: HeatmapPoint =
+				hasExtras || dimmed
+					? {
+							value: tuple,
+							...(hasExtras && { extras: extractTooltipExtras(row, fields) }),
+							...(dimmed && { itemStyle: { opacity: crossFilterDimOpacity() } })
+						}
+					: tuple;
+			return { point, row };
 		});
 
-		// Sort by y coordinate ascending to ensure proper rendering
-		transformedData.sort((a, b) => {
-			const av = Array.isArray(a) ? a[1] : a.value[1];
-			const bv = Array.isArray(b) ? b[1] : b.value[1];
+		// Sort by y coordinate ascending to ensure proper rendering; rows stay
+		// index-aligned with the points so click handlers can find the source row.
+		points.sort((a, b) => {
+			const av = Array.isArray(a.point) ? a.point[1] : a.point.value[1];
+			const bv = Array.isArray(b.point) ? b.point[1] : b.point.value[1];
 			return av - bv;
 		});
+		const transformedData = points.map((p) => p.point);
+		const rows = points.map((p) => p.row);
 
 		// Calculate min/max values
 		const values = transformedData.map((d) => (Array.isArray(d) ? d[2] : d.value[2]));
@@ -339,6 +358,7 @@
 
 		return {
 			data: transformedData,
+			rows,
 			xCategories,
 			yCategories,
 			minValue,
@@ -628,6 +648,9 @@
 			class={cn('h-full w-full flex-1', !height && 'min-h-[300px]')}
 			options={stableOptions}
 			group={props.connect_group}
+			onSeriesClick={crossFilter.canSelect ? handleSeriesClick : undefined}
+			onBlankClick={crossFilter.canSelect ? handleBlankClick : undefined}
+			onOptionsApplied={crossFilter.active ? fadeCrossFilterHighlight : undefined}
 		/>
 
 		<div class="absolute top-2 right-2">

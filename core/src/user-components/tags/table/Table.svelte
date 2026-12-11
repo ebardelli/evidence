@@ -52,7 +52,14 @@
 		getIndentAmount,
 		computeRowMetadata
 	} from './table-collapsible';
-	import { getRowClasses } from './table-styles';
+	import { getCellEmphasis, getRowClasses } from './table-styles';
+	import {
+		getCellHref,
+		getColorVizBorders,
+		getColumnDisplayFormat,
+		getDynamicFormat,
+		hasColorViz as cellHasColorViz
+	} from './table-cell-display';
 	import { useComparisonTooltip } from '../../common/comparison-tooltips/useComparisonTooltip';
 	import {
 		ComparisonTooltip,
@@ -63,7 +70,10 @@
 	import { getPrintModeContext } from '../../../print-mode.context';
 	import { TableModel } from './TableModel.svelte';
 	import { getModelContext } from '../../model-context.svelte';
-	import { buildTableExcelExportHandler } from './table-export';
+	import { buildTableExcelExportHandler, buildTableExcelSheet } from './table-export';
+	import type { ExcelSheet } from '../../../shims/excel/workbook';
+	import type { ExcelFont } from '../../../shims/excel/font';
+	import { resolveExcelPalette } from '../../../shims/excel/palette';
 	import { browser } from '../../../shims/env';
 	import { logger } from '../../../shims/logger';
 	import { getPageSettingsContext } from '../../../page-settings.context';
@@ -73,6 +83,10 @@
 		mergeCurrentSearchParams
 	} from '../../common/transform-internal-link';
 	import { page } from '$app/state';
+	import {
+		isMultiSelectEvent,
+		releaseOnUnmount
+	} from '../../../cross-filter/cross-filter-binding.svelte';
 	const localeContext = getLocaleContext();
 	const formatValue = $derived(localeContext.formatValue);
 
@@ -80,13 +94,16 @@
 	type Props = UserComponentProps<typeof schema> & SQLProps;
 
 	// Setup query infrastructure
-	const { getComponentId, setError, setCustomExportHandler } = getComponentWrapperContext();
+	const { getComponentId, setError, setCustomExportHandler, setCrossFilter } =
+		getComponentWrapperContext();
 	const componentId = $derived(getComponentId());
 	const queryInfoContext = getQueryInfoContext();
 	const printing = getPrintModeContext();
 	const rendererContext = getRendererContext();
 
 	const model = getModelContext({ expected: TableModel });
+	setCrossFilter?.(model.crossFilter);
+	releaseOnUnmount(model.crossFilter);
 	const query = model.query;
 	const projectSettings = $derived(model.projectSettings);
 
@@ -222,7 +239,13 @@
 	});
 
 	$effect(() => {
-		return queryInfoContext?.registerQuery(componentId, 'table', query, title);
+		return queryInfoContext?.registerQuery(
+			componentId,
+			'table',
+			query,
+			title,
+			browser ? buildExcelSheet : undefined
+		);
 	});
 
 	type TableRow = DataPoint & { __hideCell?: Record<string, boolean> };
@@ -333,9 +356,50 @@
 		return result;
 	});
 
+	// Whether repeated dimension values render as one merged cell (rowspan), as they do with subtotals.
+	const mergesRepeatedValues = $derived(
+		!model.serverSidePaginated && model.needsSubtotals && model.measures.length > 0 && !collapsible
+	);
+
+	function buildExcelSheet(font: ExcelFont): ExcelSheet {
+		return buildTableExcelSheet(sortedPivotData, {
+			font,
+			title,
+			subtitle,
+			rawRows: rows,
+			palette: resolveExcelPalette(themeContext.themes.light, { cardMode: pageSettings().cards }),
+			rowShading: row_shading,
+			rowLines: row_lines,
+			wrap,
+			wrapTitles: wrap_titles,
+			formatTitles: format_titles,
+			freezeColumns: freeze_columns,
+			grouping: isCollapsibleActive
+				? { kind: 'collapsible', collapsedGroups: effectiveCollapsedGroups }
+				: mergesRepeatedValues
+					? { kind: 'merged', repeatValues: Boolean(repeat_values) }
+					: undefined,
+			hiddenColumns: link && shouldHideLinkColumn ? new Set([link]) : undefined,
+			downIsGood: pageSettings().down_is_good,
+			firstDayOfWeek: projectSettings.first_day_of_week,
+			translate: localeContext.t,
+			formatValue: localeContext.formatValue,
+			resolveLink: (href) => {
+				const url = transformInternalLink(href, rendererContext.context, page.params, {
+					hrefIncludesProjectSlug: false
+				});
+				try {
+					return new URL(url, window.location.href).href;
+				} catch {
+					return undefined;
+				}
+			}
+		});
+	}
+
 	const customTableExportHandler = $derived.by(() => {
 		if (!browser) return undefined;
-		return buildTableExcelExportHandler({ sortedPivotData, title, subtitle });
+		return buildTableExcelExportHandler({ getSheet: buildExcelSheet, title });
 	});
 
 	$effect(() => {
@@ -716,6 +780,29 @@
 		}
 	}
 
+	// === CROSS-FILTER ===
+	const crossFilter = model.crossFilter;
+	$effect(() => crossFilter.register());
+	// A row link already owns the click; selection would navigate away before it could show.
+	const rowsHighlightable = $derived(crossFilter.canSelect && !link);
+	// A table of only inexact columns still highlights a peer's selection; it just has nothing to click.
+	const rowsSelectable = $derived(rowsHighlightable && crossFilter.clickColumns.length > 0);
+
+	function handleRowSelect(row: Record<string, unknown>, event: MouseEvent) {
+		if (!rowsSelectable) return;
+		if (window.getSelection()?.toString()) return;
+		crossFilter.toggle(row, { multi: isMultiSelectEvent(event) });
+	}
+
+	// Shift-click adds a row; left alone it extends a text selection, which handleRowSelect reads as copying.
+	function preventShiftTextSelection(event: MouseEvent) {
+		if (event.shiftKey) event.preventDefault();
+	}
+
+	function isRowSelected(row: Record<string, unknown>): boolean {
+		return crossFilter.hasPeerSelection && crossFilter.isSelected(row);
+	}
+
 	// Use the shared comparison tooltip composable
 	const { createTooltipHandlers } = useComparisonTooltip();
 
@@ -824,43 +911,49 @@
 						{@const rowColorStyles = rowColorValue
 							? calculateColorStylesFromHex(rowColorValue)
 							: null}
+						<!-- Cross-filter: selectable data rows highlight their own selection and dim the rest -->
+						{@const rowHighlightable = rowsHighlightable && isDataRow}
+						{@const rowSelectable = rowsSelectable && isDataRow}
+						{@const rowSelected = rowHighlightable && isRowSelected(row)}
+						{@const rowDimmed = rowHighlightable && crossFilter.hasPeerSelection && !rowSelected}
 						<tr
-							class={isCollapsibleActive
-								? getRowClasses({
-										rowLines: row_lines,
-										rowShading: row_shading && !rowColorStyles,
-										isCollapsibleActive,
-										isCollapsibleSubtotal,
-										isDataRow,
-										hasRowLink: Boolean(hasRowLink),
-										isTotal: row.render_type === 'row_total',
-										totalPosition: total_position
-									})
-								: cn(
-										row_lines ? 'border-b border-(--theme-table-row-border)' : 'border-0',
-										row_shading && isDataRow && !rowColorStyles ? 'even:bg-muted' : '',
-										'transition-colors',
-										hasRowLink ? 'cursor-pointer hover:bg-(--theme-table-hover)' : ''
-									)}
+							class={cn(
+								isCollapsibleActive
+									? getRowClasses({
+											rowLines: row_lines,
+											rowShading: row_shading && !rowColorStyles,
+											isCollapsibleActive,
+											isCollapsibleSubtotal,
+											isDataRow,
+											hasRowLink: Boolean(hasRowLink),
+											isTotal: row.render_type === 'row_total',
+											totalPosition: total_position
+										})
+									: cn(
+											row_lines ? 'border-b border-(--theme-table-row-border)' : 'border-0',
+											row_shading && isDataRow && !rowColorStyles ? 'even:bg-muted' : '',
+											'transition-colors',
+											hasRowLink ? 'cursor-pointer hover:bg-(--theme-table-hover)' : ''
+										),
+								rowSelectable && 'cursor-pointer hover:bg-(--theme-table-hover)',
+								rowSelected && 'bg-primary/10 even:bg-primary/10 hover:bg-primary/15',
+								rowDimmed && 'opacity-50'
+							)}
+							aria-selected={rowHighlightable ? rowSelected : undefined}
+							onmousedown={rowSelectable ? preventShiftTextSelection : undefined}
 							onclick={isCollapsibleSubtotal
 								? () => toggleGroupCollapse(subtotalGroupKey)
 								: hasRowLink
 									? () => handleRowClick(row)
-									: undefined}
+									: rowSelectable
+										? (e) => handleRowSelect(row, e)
+										: undefined}
 						>
 							{#each displayPivotData.columns
 								.map( (col, tableColumnIndex) => ({ col, tableColumnIndex, cellColumnMeta: displayPivotData.columnMeta.find((c) => c.key === col) }) )
 								.filter( ({ tableColumnIndex }) => shouldRenderCell(rowIndex, tableColumnIndex) ) as { col, tableColumnIndex, cellColumnMeta }, renderedCellIndex}
 								{@const cellEffectiveAlign = cellColumnMeta?.align ?? 'left'}
-								{@const hasColorViz =
-									cellColumnMeta?.viz === 'color' &&
-									row[col] !== null &&
-									row[col] !== undefined &&
-									(cellColumnMeta?.color_options?.conditional_colors || !isNaN(Number(row[col]))) &&
-									row.render_type !== 'row_total' &&
-									(row.render_type !== 'row_subtotal' ||
-										(!cellColumnMeta?.color_options?.conditional_colors &&
-											cellColumnMeta?.viz_include_subtotals !== false))}
+								{@const hasColorViz = cellHasColorViz(cellColumnMeta, row, row[col])}
 								{@const colorStyles = hasColorViz
 									? calculateColorStyles(
 											cellColumnMeta,
@@ -896,6 +989,12 @@
 									row_shading && isDataRow && isEvenRow && !hasRowspan && !rowColorStyles
 										? 'bg-muted'
 										: 'bg-background'}
+								{@const cellEmphasis = getCellEmphasis(
+									row.render_type,
+									row.subtotal_level ?? 1,
+									tableColumnIndex,
+									cellColumnMeta?.render_type
+								)}
 								{@const cellClasses = cn(
 									// Base cell styles
 									'relative align-middle',
@@ -908,19 +1007,17 @@
 
 									// Row type styling (totals, subtotals, etc.) — theme-driven via
 									// --theme-table-* vars (defaults match the old solid colors).
-									row.render_type === 'row_total'
+									cellEmphasis === 'total'
 										? 'border-t border-foreground/40 dark:border-foreground/40 bg-(--theme-table-total-bg) font-semibold'
-										: row.render_type === 'row_subtotal'
-											? tableColumnIndex >= (row.subtotal_level ?? 1) - 1
-												? 'border-t border-foreground/40 dark:border-foreground/40 bg-(--theme-table-subtotal-bg) font-semibold'
-												: ''
-											: displayPivotData.columnMeta.find((c) => c.key === col)?.render_type ===
-												  'column_total'
-												? 'bg-(--theme-table-pivot-bg) font-semibold'
-												: displayPivotData.columnMeta.find((c) => c.key === col)?.render_type ===
-													  'column_subtotal'
-													? 'bg-(--theme-table-pivot-bg) font-semibold dark:border-r-(--theme-table-row-border)'
-													: '',
+										: cellEmphasis === 'subtotal'
+											? 'border-t border-foreground/40 dark:border-foreground/40 bg-(--theme-table-subtotal-bg) font-semibold'
+											: cellEmphasis === 'pivot'
+												? cn(
+														'bg-(--theme-table-pivot-bg) font-semibold',
+														cellColumnMeta?.render_type === 'column_subtotal' &&
+															'dark:border-r-(--theme-table-row-border)'
+													)
+												: '',
 
 									// Dimension cell merging background (for rowspan cells) - only if not frozen (frozen cells handle this via frozenCellBg)
 									// Use effective dimension count from pivotData config (accounts for converted pivots)
@@ -973,22 +1070,17 @@
 								{@const colorVizStyle = effectiveColorStyles
 									? (() => {
 											const nextRow = visibleRows[rowIndex + 1];
-											const nextRowIsTotal =
-												nextRow?.render_type === 'row_total' ||
-												nextRow?.render_type === 'row_subtotal';
+											const borders = getColorVizBorders(effectiveColorStyles, {
+												nextRowIsTotal:
+													nextRow?.render_type === 'row_total' ||
+													nextRow?.render_type === 'row_subtotal',
+												emphasis: cellEmphasis,
+												collapsible: Boolean(collapsible)
+											});
 											return (
 												`background-color: ${effectiveColorStyles.backgroundColor}; color: ${effectiveColorStyles.color};` +
-												(!nextRowIsTotal
-													? ` border-bottom: 1px solid ${effectiveColorStyles.borderBottomColor};`
-													: '') +
-												(row.render_type === 'row_total'
-													? ` border-top: 1px solid ${effectiveColorStyles.topBorderColor};`
-													: '') +
-												(row.render_type === 'row_subtotal' &&
-												!collapsible &&
-												tableColumnIndex >= (row.subtotal_level ?? 1) - 1
-													? ` border-top: 1px solid ${effectiveColorStyles.topBorderColor};`
-													: '')
+												(borders.bottom ? ` border-bottom: 1px solid ${borders.bottom};` : '') +
+												(borders.top ? ` border-top: 1px solid ${borders.top};` : '')
 											);
 										})()
 									: cellColumnMeta?.red_negatives &&
@@ -1001,11 +1093,7 @@
 										? cellColumnMeta.repeat_values
 										: repeat_values}
 								{@const effectiveRowspan =
-									model.serverSidePaginated ||
-									!model.needsSubtotals ||
-									model.measures.length === 0 ||
-									collapsible ||
-									cellRepeat
+									!mergesRepeatedValues || cellRepeat
 										? 1
 										: (visibleRows[rowIndex].__rowspans?.[tableColumnIndex] ?? 1)}
 								<td
@@ -1031,35 +1119,9 @@
 												? row[col]
 												: String(row[col])}
 										{@const columnMeta = displayPivotData.columnMeta.find((c) => c.key === col)}
-										{@const dynamicFmt = (() => {
-											// Check if measure has fmt_column defined
-											if (cellColumnMeta?.fmt_column && cellColumnMeta.fmt_column in row) {
-												const fmtValue = row[cellColumnMeta.fmt_column];
-												return fmtValue !== null && fmtValue !== undefined
-													? String(fmtValue)
-													: undefined;
-											}
-											return undefined;
-										})()}
-										{@const cellDisplayFormat = (() => {
-											// If there's dynamic formatting, use it
-											if (dynamicFmt) return dynamicFmt;
-
-											// If there's a comparison, use abs_fmt/pct_fmt based on display_type
-											if (cellColumnMeta?.comparison?.compare_vs) {
-												const displayType = cellColumnMeta.comparison.display_type ?? 'pct';
-												if (displayType === 'pct') {
-													return cellColumnMeta.comparison.pct_fmt || 'pct';
-												} else if (displayType === 'compared_value') {
-													return cellColumnMeta?.fmt;
-												} else {
-													return cellColumnMeta.comparison.abs_fmt || cellColumnMeta?.fmt || 'num0';
-												}
-											}
-
-											// Otherwise use the column's format
-											return cellColumnMeta?.fmt;
-										})()}
+										{@const dynamicFmt = getDynamicFormat(cellColumnMeta, row)}
+										{@const cellDisplayFormat =
+											dynamicFmt || getColumnDisplayFormat(cellColumnMeta)}
 										{@const sparklineVizConfig = model.allUnifiedColumns.find(
 											(column) =>
 												column.viz === 'sparkline' && column.alias === (columnMeta?.alias || col)
@@ -1240,9 +1302,7 @@
 											</span>
 										{/snippet}
 
-										{@const href = cellColumnMeta?.link
-											? (row[`__link_${cellColumnMeta.alias}`] ?? row[cellColumnMeta.link])
-											: null}
+										{@const href = getCellHref(cellColumnMeta, row)}
 										{@const transformedDimHref = href
 											? transformInternalLink(String(href), rendererContext.context, page.params, {
 													hrefIncludesProjectSlug: false
@@ -1302,7 +1362,9 @@
 				/>
 			{:else}
 				<!-- No results state -->
-				<TableNoResults />
+				<TableNoResults
+					message={crossFilter.filtered && !error ? 'No data for this selection' : undefined}
+				/>
 			{/if}
 		</table>
 

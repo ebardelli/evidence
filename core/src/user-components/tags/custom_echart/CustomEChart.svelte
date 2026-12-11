@@ -9,9 +9,9 @@
 	import ComponentTitle from '../../common/ComponentTitle.svelte';
 	import { cn } from '../../../shadcn/utils';
 	import { getDefaultConnection } from '../../../QueryService.context';
-	import type { SQLProps } from '../../common/sql-options';
-	import { extractSQLProps } from '../../common/sql-options';
-	import { buildCustomEchartSQLConfig } from './build-custom-echart-sql';
+	import type { SQLProps, SQLQueryConfig } from '../../common/sql-options';
+	import { customEchartSql } from './sql';
+	import { stableQueries, componentSqlEnv } from '../../component-sql';
 	import { buildCustomEchartOptions } from './build-custom-echart-options';
 	import { getElevatedChartTooltipCss } from '../../common/chart-tooltip-elevation';
 	import {
@@ -35,6 +35,10 @@
 	import { createResolvers } from '../../common/use-variable-processing';
 	import { getProjectSettingsContext } from '../../../project-settings.context';
 	import { getAutoRefreshContext } from '../../../auto-refresh.context.svelte';
+	import {
+		createCrossFilterBinding,
+		withCrossFilterProps
+	} from '../../../cross-filter/cross-filter-binding.svelte';
 	import { getLocaleContext } from '../../../locale/locale.context.svelte';
 
 	const { getComponentId, setError, hasBlockingErrors } = getComponentWrapperContext();
@@ -51,18 +55,9 @@
 
 	const props: Props = $props();
 	const height = $derived(props.height);
-	const filterIds = $derived(props.filters);
 	const renderer = $derived(props.renderer ?? 'canvas');
 
 	const hasValidationErrors = $derived(hasBlockingErrors());
-
-	const {
-		where: rawWhere,
-		having,
-		limit,
-		order,
-		qualify
-	} = $derived.by(() => extractSQLProps(props));
 
 	const connection = getDefaultConnection();
 	const repeatFilters = getRepeatContext()?.filters;
@@ -77,9 +72,18 @@
 		return new VariableProcessor(filterContexts, inlineQueries);
 	});
 
-	const { resolveText, resolveSql } = $derived(createResolvers(variableProcessor));
-
-	const resolvedTableName = $derived(resolveText(props.data));
+	const getProjectSettings = getProjectSettingsContext();
+	const env = $derived(
+		componentSqlEnv({
+			variableProcessor: variableProcessor,
+			dialect: connection.dialect,
+			metricsCatalog: undefined,
+			projectSettings: getProjectSettings(),
+			filterContexts: [repeatFilters, pageFilters],
+			inlineQueries
+		})
+	);
+	const { resolveText } = $derived(env.resolvers);
 
 	// `shouldBeJsMode` is the single source of truth for routing — same call
 	// the validator uses, so edit-time errors and runtime branching can't drift.
@@ -140,26 +144,21 @@
 	const info = $derived(resolveText(props.info) ?? '');
 	const info_link = $derived(resolveText(props.info_link) ?? '');
 	const info_link_title = $derived(resolveText(props.info_link_title) ?? '');
-	const where = $derived(resolveSql(props.where) ?? rawWhere);
-	const resolvedDateRange = $derived(resolveText(props.date_range) ?? props.date_range);
-
-	const queryConfig = $derived.by(() => {
-		if (hasValidationErrors) {
-			return;
-		}
-
-		return buildCustomEchartSQLConfig({
-			data: resolvedTableName,
-			filters: filterIds,
-			where,
-			date_range: resolvedDateRange,
-			having,
-			qualify,
-			order,
-			limit,
-			dialect: connection.dialect
-		});
+	const crossFilter = createCrossFilterBinding({
+		enabled: () => props.cross_filter,
+		data: () => resolveText(props.data),
+		connection: () => connection
 	});
+
+	const keepStable = stableQueries<SQLQueryConfig>();
+	const queries = $derived(
+		keepStable(
+			hasValidationErrors
+				? []
+				: customEchartSql.queries(withCrossFilterProps(props, crossFilter), env, undefined)
+		)
+	);
+	const queryConfig = $derived(queries.find((q) => q.role === 'data')?.config);
 
 	const autoRefreshCtx = getAutoRefreshContext();
 	const query = new Query(

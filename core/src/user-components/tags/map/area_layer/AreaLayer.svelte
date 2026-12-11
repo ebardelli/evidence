@@ -11,6 +11,9 @@
 	import { getInlineQueriesContext } from '../../../common/inline-queries';
 	import { VariableProcessor } from '../../../../filter-variables/VariableProcessor';
 	import { createResolvers } from '../../../common/use-variable-processing';
+	import { getDefaultConnection } from '../../../../QueryService.context';
+	import { createCrossFilterBinding } from '../../../../cross-filter/cross-filter-binding.svelte';
+	import { resolveAreaLayerSqlInputs } from './sql';
 
 	export type AreaLayerUserProps = UserComponentProps<typeof schema> & SQLProps;
 	export type AreaLayerProps = AreaLayerUserProps;
@@ -34,28 +37,48 @@
 		return new VariableProcessor(filterContexts, inlineQueries);
 	});
 
-	const { resolveText, resolveColumn } = $derived(createResolvers(variableProcessor));
+	const resolvers = $derived(createResolvers(variableProcessor));
+	const { resolveText } = $derived(resolvers);
 
 	// Create processed props getter for the model
 	const processedProps = $derived.by(() => ({
 		...props,
-		data: resolveText(props.data) ?? props.data,
-		area_id: resolveColumn(props.area_id) ?? props.area_id,
-		value: resolveColumn(props.value) ?? props.value,
+		...resolveAreaLayerSqlInputs(props, { resolvers }),
 		value_fmt: resolveText(props.value_fmt) ?? props.value_fmt,
 		legend_label: resolveText(props.legend_label) ?? props.legend_label,
-		data_labels: resolveText(props.data_labels) ?? props.data_labels,
-		date_range: resolveText(props.date_range) ?? props.date_range
+		data_labels: resolveText(props.data_labels) ?? props.data_labels
 	}));
 
 	const mapContext = getMapContext();
 
 	let areaLayer: ReturnType<typeof mapContext.addAreaLayer>['areaLayer'] | undefined = $state();
 
+	const connection = getDefaultConnection();
+	const crossFilter = createCrossFilterBinding({
+		enabled: () => processedProps.cross_filter,
+		data: () => processedProps.data,
+		connection: () => connection,
+		columns: () => areaLayer?.crossFilterColumns ?? [],
+		resultColumns: () => areaLayer?.query.result?.columns
+	});
+	$effect(() => crossFilter.register());
+
 	onMount(() => {
-		const { areaLayer: layer, removeAreaLayer } = mapContext.addAreaLayer(() => processedProps);
+		const { areaLayer: layer, removeAreaLayer } = mapContext.addAreaLayer(
+			() => processedProps,
+			crossFilter
+		);
 		areaLayer = layer;
 		return removeAreaLayer;
+	});
+
+	// Highlight this layer's own selection whenever it (or the layer) changes.
+	$effect(() => {
+		const map = mapContext.getMap();
+		if (!areaLayer || !map) return;
+		void crossFilter.peerSelections;
+		void areaLayer.isAddedToMap;
+		areaLayer.applySelection(map);
 	});
 
 	// Register query with query info context

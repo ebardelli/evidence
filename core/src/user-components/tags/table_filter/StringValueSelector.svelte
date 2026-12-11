@@ -6,10 +6,10 @@
 	import { Button } from '../../../shadcn/components/ui/button';
 	import { CheckIcon } from 'lucide-svelte';
 	import type { FilterState, ColumnFilter } from './types';
-	import { generateFilterSQL, buildValueQueryOrder } from './filterUtils.svelte';
+	import { tableFilterSql, VALUES_LIMIT, type TableFilterSqlProps } from './sql';
+	import { componentSqlEnv, queryConfigForRole } from '../../component-sql';
 	import { Virtualizer, type VirtualizerHandle } from 'virtua/svelte';
 	import { getRepeatContext } from '../repeat/repeat-context';
-	import { processColumnExpression } from '../../common/sql-expression-utils';
 	import type { SQLQueryConfig } from '../../common/sql-options';
 	import { getPageFiltersContext } from '../../../page-filters-context';
 	import { getInlineQueriesContext } from '../../common/inline-queries';
@@ -129,58 +129,30 @@
 	});
 
 	let columnValuesSql: SQLQueryConfig | undefined = $state();
-
-	const VALUES_LIMIT = 10000;
+	let loadedSearch = $state<string | null>(null);
 
 	function loadColumnValues() {
+		loadedSearch = searchInput;
 		columnValuesSql = buildValuesQuery(searchInput);
 	}
 
-	function buildValuesQuery(search: string): SQLQueryConfig {
-		let whereClause = `${columnName} IS NOT NULL`;
-
-		// When minimumRecords is set, we need to filter based on other filters
-		// Always consider other filters when loading values
-		const otherFilters = {
-			...filterState,
-			filters: filterState.filters.filter((f: ColumnFilter) => f.columnId !== columnName)
-		};
-
-		const otherFilterSQL = generateFilterSQL(otherFilters, connection.dialect);
-
-		if (otherFilterSQL) {
-			whereClause = `${columnName} IS NOT NULL AND (${otherFilterSQL})`;
-		}
-
-		// Add search condition if it exists (like dropdown)
-		if (search.trim()) {
-			const escapedSearch = connection.dialect.escapeStringLiteral(search.trim());
-			whereClause += ` AND ${connection.dialect.caseInsensitiveLike(connection.dialect.castToString(columnName), `%${escapedSearch}%`)}`;
-		}
-
-		// Process column expressions like the Dropdown component
-		// Dedup via GROUP BY: inline DISTINCT emits `GROUP BY DISTINCT`, which Cube rejects.
-		const valueProcessed = processColumnExpression(
-			{
-				value: `${columnName} as value`
-			},
-			connection.dialect
+	// Through tableFilterSql (component-sql.ts); the config is frozen when it loads, so
+	// this runs on open and on the search timer rather than as a $derived.
+	const sqlEnv = componentSqlEnv({
+		variableProcessor: null,
+		dialect: connection.dialect,
+		metricsCatalog: undefined,
+		projectSettings: undefined,
+		filterContexts: [repeatFilters, pageFilters],
+		inlineQueries
+	});
+	function buildValuesQuery(search: string): SQLQueryConfig | undefined {
+		const queries = tableFilterSql.queries(
+			{ data: tableExpressionName, minimumRecords } as TableFilterSqlProps,
+			sqlEnv,
+			{ column: { name: columnName, type: 'string' }, filterState, search, matchAll: null }
 		);
-
-		const countProcessed = processColumnExpression(
-			{
-				value: 'COUNT(*) as count'
-			},
-			connection.dialect
-		);
-
-		return {
-			tableExpressionName,
-			columns: [valueProcessed, countProcessed],
-			where: whereClause,
-			order: buildValueQueryOrder(columnName, minimumRecords),
-			limit: VALUES_LIMIT
-		};
+		return queryConfigForRole(queries, 'values') as SQLQueryConfig | undefined;
 	}
 
 	const queryDeps = {
@@ -242,16 +214,25 @@
 		return true;
 	}
 
+	const loadedRowCount = $derived(columnValuesQuery.result?.rows.length ?? 0);
+
+	// Without a search, the selection is an explicit list, so it needs every value loaded
 	const canSelectAll = $derived(
 		multiple &&
 			matchAllSearch === null &&
-			searchInput.trim() !== '' &&
 			!loading &&
-			(columnValuesQuery.result?.rows.length ?? 0) > 0
+			loadedSearch === searchInput &&
+			loadedRowCount > 0 &&
+			(searchInput.trim() !== '' || loadedRowCount < VALUES_LIMIT)
 	);
 
 	function selectAll() {
 		const term = searchInput.trim();
+		// `contains ''` would match everything, which is the same as no filter
+		if (term === '') {
+			selectedValues = Array.from(new Set([...selectedValues, ...loadedValues()]));
+			return;
+		}
 		// `contains` would also match values disabled by minimumRecords, or drop earlier picks
 		const keepsEarlierPicks = selectedValues.every((value) => matchesSearch(value, term));
 		if (minimumRecords === null && keepsEarlierPicks) {

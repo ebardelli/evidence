@@ -5,13 +5,12 @@
 	import SamplingIndicator from '../../../common/SamplingIndicator.svelte';
 	import { schema } from './schema';
 	import merge from 'lodash/merge';
-	import type { UserComponentProps } from '../../../types';
+	import type { DataPoint, UserComponentProps } from '../../../types';
 	import ComponentTitle from '../../../common/ComponentTitle.svelte';
 	import type { ECharts as EChartsInstance } from 'echarts';
 	import CustomLegend from '../../echarts/CustomLegend.svelte';
 	import { cn } from '../../../../shadcn/utils';
 	import { getDefaultConnection } from '../../../../QueryService.context';
-	import { extractSQLProps } from '../../../common/sql-options';
 	import { processColumnExpression } from '../../../common/sql-expression-utils';
 	import { getRepeatContext } from '../../repeat/repeat-context';
 	import { setComboChartContext } from './combo-chart-context';
@@ -39,7 +38,7 @@
 	import { getProjectSettingsContext } from '../../../../project-settings.context';
 	import { getLocaleContext } from '../../../../locale/locale.context.svelte';
 	import { getAutoRefreshContext } from '../../../../auto-refresh.context.svelte';
-	import { getDefaultFormatForDateGrain, coarserGrain } from '../../../common/date-options';
+	import { getDefaultFormatForDateGrain } from '../../../common/date-options';
 	import { getElevatedChartTooltipCss } from '../../../common/chart-tooltip-elevation';
 	import { logger } from '../../../../shims/logger';
 	import {
@@ -59,6 +58,44 @@
 	import { mode } from 'mode-watcher';
 	import { escapeHtml, renderTooltipExtras } from '../../../common/tooltip-fields';
 	import { getMetricsCatalogContext } from '../../../../metrics/metrics-catalog';
+	import {
+		createCrossFilterBinding,
+		isMultiSelectEvent,
+		withCrossFilter,
+		type CrossFilterRangeInput
+	} from '../../../../cross-filter/cross-filter-binding.svelte';
+	import { getSeriesSourceRows, isPlaceholderRow } from './series/series-source-rows';
+	import {
+		applyCrossFilterHighlight,
+		continuousAxisValue,
+		crossFilterLineVisualMaps,
+		fadeCrossFilterHighlight,
+		timeAxisWallClock
+	} from '../../echarts/cross-filter-highlight';
+	import type { VisualMapComponentOption } from 'echarts/components';
+	import {
+		activateCrossFilterBrush,
+		showBrushWindow,
+		type BrushWindow,
+		crossFilterBrushOptions,
+		holdTouchesUntilBrushIntent,
+		rowsInBrush,
+		tupleItemAxisValue
+	} from '../../echarts/cross-filter-brush';
+	import type { BrushArea, BrushEndParams } from '../../echarts/echarts.action';
+	import type { BrushShape } from '../../echarts/cross-filter-brush';
+	import { axisSpanOf, rangeWindowBounds } from '../../../../cross-filter/axis-span';
+	import { brushSnapGrain } from '../../../../cross-filter/date-bucket';
+	import { asTimeAxisGrain } from './x-axis-rules';
+	import {
+		compareScalars,
+		normalizeCrossFilterScalar,
+		type CrossFilterRange
+	} from '../../../../cross-filter/cross-filter-values';
+	import type { ECElementEvent } from 'echarts';
+	import { componentSqlEnv, queryConfigForRole, stableQueries } from '../../../component-sql';
+	import { comboChartSql, resolveComboChartSqlContext } from './sql';
+	import type { SQLQueryConfig } from '../../../common/sql-options';
 
 	export type ComboChartUserProps = UserComponentProps<typeof schema>;
 	export type ComboChartInternalProps = {
@@ -81,7 +118,6 @@
 	// inside it; '' (ECharts default) everywhere else.
 	const elevatedTooltipCss = getElevatedChartTooltipCss();
 	// Note: tableName, x, series, size are resolved via resolvers after variableProcessor is created
-	const filterIds = $derived(props.filters);
 	const x_sort = $derived(props.x_sort);
 
 	const legend = $derived(props.legend ?? true);
@@ -94,7 +130,6 @@
 	const height = $derived(props.height);
 	let xAxisExtraHeight = $state(0);
 	// Note: x_axis_options, y_axis_options, y2_axis_options will be resolved after variableProcessor is created
-	const date_range = $derived(props.date_range);
 	const color_palette = $derived(props.chart_options?.color_palette);
 	const series_colors = $derived(props.chart_options?.series_colors);
 	const zoom = $derived(props.chart_options?.zoom);
@@ -105,7 +140,7 @@
 	const DEFAULT_CHART_MIN_HEIGHT_PX = 215;
 
 	const toolbox = $derived.by(() => {
-		if (!zoom) return undefined;
+		if (!zoomActive) return undefined;
 
 		return {
 			feature: {
@@ -223,7 +258,7 @@
 	});
 
 	// Create resolvers (same API as Model classes)
-	const { resolveText, resolveColumn, resolveSql } = $derived(createResolvers(variableProcessor));
+	const { resolveText, resolveColumn } = $derived(createResolvers(variableProcessor));
 
 	// Resolve axis options (nested objects)
 	// Note: booleans/numbers inside are resolved as strings by resolveText,
@@ -232,64 +267,57 @@
 	const y_axis_options = $derived(resolveText(props.y_axis_options));
 	const y2_axis_options = $derived(resolveText(props.y2_axis_options));
 
-	// Resolve props with variable support
-	const tableName = $derived(resolveText(props.data));
-	const rawX = $derived(resolveColumn(props.x));
-	// When `x=` isn't set on the parent, fall back to the first metric-driven
-	// child's view time column so an all-metric combo_chart renders without the
-	// author having to duplicate `x=` from the metric view. Later metric children
-	// derive their own x per-series; this parent-level x is only for the axis
-	// model (title, formatting, tooltip lookup).
-	const inheritedX = $derived.by(() => {
-		for (const series of seriesInOrder) {
-			const vd = series.metricCompiled?.viewDate;
-			if (vd) return vd;
-		}
-		return undefined;
-	});
-	const x = $derived(rawX ?? inheritedX);
-	// When the parent doesn't set `date_grain=`, pick the COARSEST grain across
-	// every metric child's view. Monthly-view + daily-view → month (author still
-	// overrides via explicit `date_grain=`). Coarser wins so the child with finer
-	// native data gets bucketed up at query time and both series' rows line up on
-	// one axis — the alternative (picking child #1's grain arbitrarily) left
-	// the sibling child with unaligned data and empty bars. Both children query
-	// at the shared grain via `sharedContext.dateGrain` (see SeriesModel).
-	const inheritedDateGrain = $derived.by(() => {
-		let coarsest: string | undefined;
-		for (const series of seriesInOrder) {
-			coarsest = coarserGrain(coarsest, series.metricCompiled?.viewGrain);
-		}
-		return coarsest;
-	});
+	// Provides the metric catalog to child series so `{% line metric="..." /%}`
+	// resolves its own base + aggregate independently of the combo_chart's `data=`.
+	const metricsCatalog = getMetricsCatalogContext();
+
+	const env = $derived(
+		componentSqlEnv({
+			variableProcessor: variableProcessor,
+			dialect: connection.dialect,
+			metricsCatalog,
+			projectSettings: getProjectSettings(),
+			filterContexts: [repeatFilters, pageFilters],
+			inlineQueries
+		})
+	);
+	const sqlContext = $derived(
+		resolveComboChartSqlContext(
+			props,
+			env,
+			seriesInOrder.map((series) => series.metricCompiled)
+		)
+	);
+	// Every series' query, in the order the children registered (see comboChartSql).
+	const keepSeriesQueries = stableQueries<SQLQueryConfig>();
+	const seriesQueries = $derived(
+		keepSeriesQueries(
+			comboChartSql.queries(
+				{
+					...props,
+					// A metric series consumes selections against its own base (see SeriesModel); a raw one shares the chart's.
+					seriesTags: seriesInOrder.map((series) => ({
+						...series.props,
+						filters: withCrossFilter(
+							props.filters,
+							series.metricCompiled ? series.crossFilter : crossFilter
+						)
+					}))
+				},
+				env,
+				undefined
+			)
+		)
+	);
+	const x = $derived(sqlContext.x);
 	const series = $derived(resolveColumn(props.series));
 	const _size = $derived(resolveColumn(props.size));
-	const point_title = $derived(resolveColumn(props.point_title));
+	const point_title = $derived(sqlContext.point_title);
 	const x_fmt = $derived(resolveText(props.x_fmt));
 	const y_fmt = $derived(resolveText(props.y_fmt));
 	const y2_fmt = $derived(resolveText(props.y2_fmt));
 	const size_fmt = $derived(resolveText(props.size_fmt));
-
-	// Extract SQL props early
-	const {
-		where: rawWhere,
-		having,
-		order,
-		qualify,
-		limit
-	} = $derived.by(() => extractSQLProps(props));
-	const where = $derived(resolveSql(rawWhere));
-	const rawDateGrain = $derived(resolveText(props.date_grain));
-	const date_grain = $derived(rawDateGrain ?? inheritedDateGrain);
-
-	// Resolve date range with variable interpolation
-	const resolvedDateRange = $derived.by(() => {
-		if (!date_range) return undefined;
-		return {
-			...date_range,
-			range: resolveText(date_range.range)
-		};
-	});
+	const date_grain = $derived(sqlContext.dateGrain);
 
 	// Local processed columns for ComboChart's own UI needs (xAxisModel, export handler).
 	// Children consume raw attrs via sharedQueryContext and call buildChartSQLConfig themselves.
@@ -314,34 +342,302 @@
 		return processColumnExpression({ value: _size }, connection.dialect);
 	});
 	const xColumnName = $derived(xProcessed?.alias);
+	const seriesProcessed = $derived.by(() => {
+		if (!series) return null;
+		return processColumnExpression({ value: series }, connection.dialect);
+	});
 
-	// Provides the metric catalog to child series so `{% line metric="..." /%}`
-	// resolves its own base + aggregate independently of the combo_chart's `data=`.
-	const metricsCatalog = getMetricsCatalogContext();
+	// A scatter of raw (un-aggregated) values plots one row per point, so a
+	// point is (x, y) and a dragged box is an x range and a y range. Aggregated
+	// y values can't be filtered on (no WHERE on a SUM), so those charts brush x only.
+	const boxY = $derived.by(() => {
+		if (seriesInOrder.length === 0) return undefined;
+		if (!seriesInOrder.every((s) => s.type === 'scatter' && s.props.axis !== 'y2'))
+			return undefined;
+		const first = seriesInOrder[0].yProcessed;
+		if (first.hasAgg) return undefined;
+		if (!seriesInOrder.every((s) => s.yProcessed.alias === first.alias && !s.yProcessed.hasAgg))
+			return undefined;
+		return first;
+	});
+
+	// A mark is (x) on a single-series chart, (x, series) when a series column
+	// splits it, and (x, y[, series]) on a raw scatter, so a stacked segment or
+	// grouped bar filters on both and a scatter point is one row.
+	const crossFilter = createCrossFilterBinding({
+		enabled: () => props.cross_filter,
+		selectColumns: () => props.cross_filter_columns,
+		data: () => sqlContext.tableExpressionName,
+		connection: () => connection,
+		columns: () => {
+			if (!xProcessed) return [];
+			const columns = [{ alias: xProcessed.alias, sql: xProcessed.sqlWithoutAlias }];
+			if (boxY) columns.push({ alias: boxY.alias, sql: boxY.sqlWithoutAlias });
+			if (seriesProcessed)
+				columns.push({ alias: seriesProcessed.alias, sql: seriesProcessed.sqlWithoutAlias });
+			return columns;
+		},
+		// A year axis is categorical, so its grain comes from the attribute, or a chip reads `Jan 1, 2021`
+		grain: () => xAxisModel.timeAxisGrain ?? asTimeAxisGrain(date_grain),
+		resultColumns: () => seriesInOrder.flatMap((s) => s.query?.result?.columns ?? [])
+	});
+	$effect(() => crossFilter.register());
+
+	function markValues(params: ECElementEvent): Record<string, unknown> | undefined {
+		const rows = getSeriesSourceRows(seriesOptions[params.seriesIndex ?? -1]);
+		const row = rows?.[params.dataIndex];
+		return row && xColumnName ? (row as Record<string, unknown>) : undefined;
+	}
+
+	// Every real row behind the chart's data series, for turning a brushed range
+	// or a category into marks.
+	const allRows = () =>
+		seriesOptions.flatMap(
+			(s) =>
+				(getSeriesSourceRows(s) ?? []).filter((row) => !isPlaceholderRow(row)) as Record<
+					string,
+					unknown
+				>[]
+		);
+
+	function handleSeriesClick(params: ECElementEvent) {
+		if (!crossFilter.canSelect) return;
+		const multi = isMultiSelectEvent(params.event?.event);
+		const values = markValues(params);
+		if (values) {
+			if (multi && extendRangeTo(values)) return;
+			crossFilter.toggle(values, { multi, rows: allRows });
+			return;
+		}
+		// The body of a line (no dataIndex) stands for its whole series, as in
+		// Power BI; on a single-series chart there is nothing narrower to select.
+		if (params.dataIndex === undefined && seriesProcessed) {
+			const first = getSeriesSourceRows(seriesOptions[params.seriesIndex ?? -1])?.[0];
+			if (first)
+				crossFilter.toggle(first as Record<string, unknown>, {
+					multi,
+					columns: [seriesProcessed.alias],
+					rows: allRows
+				});
+		}
+	}
+
+	// Clicking a category label selects the whole category across every series
+	// (Power BI / Tableau header click) — the only one-click way to pick a
+	// stacked or grouped bar as a whole.
+	function handleAxisClick(params: ECElementEvent) {
+		if (!crossFilter.canSelect || !xColumnName || continuousX) return;
+		if (params.componentType !== 'xAxis') return;
+		const label = String(params.value);
+		const row = allRows().find((r) => String(r[xColumnName]) === label);
+		if (!row) return;
+		crossFilter.toggle(row, {
+			multi: isMultiSelectEvent(params.event?.event),
+			columns: [xColumnName],
+			rows: allRows
+		});
+	}
+
+	// Legend click selects the series across every x (Power BI / Tableau legend click).
+	const seriesAlias = $derived(seriesProcessed?.alias);
+	// An entry is the ECharts series name, `<series value> - <measure>` once there are several measures.
+	function legendRows(name: string): Record<string, unknown>[] {
+		const option = seriesOptions.find((s) => s.name === name);
+		const rows = (getSeriesSourceRows(option) ?? []).filter((row) => !isPlaceholderRow(row));
+		if (rows.length > 0) return rows as Record<string, unknown>[];
+		return seriesAlias ? allRows().filter((r) => String(r[seriesAlias]) === name) : [];
+	}
+	const legendSelect = $derived(
+		crossFilter.canSelect && seriesAlias
+			? (name: string, event: MouseEvent) => {
+					const row = legendRows(name)[0];
+					if (row)
+						crossFilter.toggle(row, {
+							multi: isMultiSelectEvent(event),
+							columns: [seriesAlias],
+							rows: allRows
+						});
+				}
+			: undefined
+	);
+	const legendIsSelected = (name: string) =>
+		seriesAlias !== undefined && legendRows(name).some((r) => crossFilter.isSelected(r));
+
+	// Clicking empty plot clears this chart's own selection (Tableau / Power BI).
+	function handleBlankClick() {
+		if (crossFilter.hasPeerSelection) crossFilter.clear();
+	}
+
+	// Drag-to-select on a continuous x axis; it replaces drag-to-zoom while this
+	// chart can make selections. Category axes stay click / modifier-click only.
+	const continuousX = $derived.by(
+		() => xAxisOptions.type === 'time' || xAxisOptions.type === 'value'
+	);
+	const brushSelect = $derived(crossFilter.canSelect && continuousX);
+	// Reads the query rows, not `seriesOptions`: the series' highlight depends on this grain.
+	const brushGrain = $derived(
+		brushSelect && xColumnName
+			? brushSnapGrain(
+					seriesInOrder.flatMap((s) =>
+						(s.query?.result?.rows ?? []).map((row) => row[xColumnName])
+					),
+					xAxisModel.timeAxisGrain,
+					asTimeAxisGrain(date_grain) !== undefined
+				)
+			: undefined
+	);
+	// Scatter plots of raw values take a box; everything else a horizontal span.
+	const brushShape = $derived<BrushShape>(boxY ? 'rect' : 'x');
+	const zoomActive = $derived(Boolean(zoom) && !brushSelect);
+	// `connect_group` relays brushEnd to every linked chart; only the chart that
+	// took the mousedown owns the gesture.
+	let brushArmed = false;
+
+	/**
+	 * A brush becomes a range on `x` spanning the covered marks — snapped to
+	 * whole date buckets when the chart has a grain, so a peer on raw timestamps
+	 * keeps every row inside the last bucket.
+	 */
+	function handleBrushEnd(params: BrushEndParams) {
+		if (!brushArmed) {
+			// A linked chart's gesture was drawn here too while it lasted; put this chart's own window back.
+			if (chart && brushSelect) showBrushWindow(chart, brushWindow);
+			return;
+		}
+		brushArmed = false;
+		if (!chart || !brushSelect || !xColumnName) return;
+		const area = params.areas[0];
+		if (!area) return;
+
+		// A box on a scatter means exactly what was drawn: the two ranges are its
+		// edges, it stays where the user put it (no re-snapping to points), and a
+		// box over empty space is an empty selection rather than nothing.
+		if (area.brushType === 'rect' && boxY) {
+			selectBox(area);
+			return;
+		}
+
+		const covered = rowsInBrush(
+			chart,
+			seriesOptions,
+			getSeriesSourceRows,
+			area,
+			(item, _row, axis) => tupleItemAxisValue(item, axis)
+		) as Record<string, unknown>[];
+		if (covered.length === 0) {
+			crossFilter.clear();
+			return;
+		}
+		selectSpans(covered);
+		// Replace the raw drag with the snapped window even when the selection didn't change.
+		showBrushWindow(chart, brushWindow);
+	}
+
+	// The selected range as a brush window on this chart's axes — shown here and
+	// on every peer chart on the same field, and kept after the gesture so it can
+	// be dragged or resized.
+	const brushWindow = $derived.by((): BrushWindow | undefined => {
+		if (!brushSelect || !xColumnName) return undefined;
+		const axisType = xAxisOptions.type === 'time' ? 'time' : 'value';
+		const bounds = (range: CrossFilterRange | undefined, type: 'time' | 'value') =>
+			range ? rangeWindowBounds(range, brushGrain, (v) => continuousAxisValue(v, type)) : undefined;
+		const x = bounds(crossFilter.peerRanges.get(xColumnName), axisType);
+		const y = boxY ? bounds(crossFilter.peerRanges.get(boxY.alias), 'value') : undefined;
+		if (!x && !y) return undefined;
+		return { x, y };
+	});
+	$effect(() => {
+		if (chart && brushSelect) showBrushWindow(chart, brushWindow);
+	});
+	$effect(() => {
+		if (chart && brushSelect) return holdTouchesUntilBrushIntent(chart);
+	});
+
+	// One start/end span per brushed axis over these marks — the brush result,
+	// and what a modifier-click after a brush grows, so the selection never
+	// becomes a list of marks.
+	function selectSpans(rows: readonly Record<string, unknown>[]) {
+		if (!xColumnName) return;
+		const xSpan = axisSpanOf(
+			rows.map((row) => row[xColumnName]),
+			brushGrain
+		);
+		if (!xSpan) return;
+		const ranges: CrossFilterRangeInput[] = [{ ...xSpan }];
+		if (boxY) {
+			const ySpan = axisSpanOf(
+				rows.map((row) => row[boxY.alias]),
+				undefined
+			);
+			if (ySpan) ranges.push({ column: boxY.alias, ...ySpan });
+		}
+		crossFilter.selectRanges(ranges);
+	}
+
+	function selectBox(area: BrushArea) {
+		if (!xColumnName || !boxY) return;
+		const [xs, ys] = (area.coordRange ?? []) as [number[], number[]];
+		if (!Array.isArray(xs) || !Array.isArray(ys) || xs.length < 2 || ys.length < 2) return;
+		const axisType = xAxisOptions.type === 'time' ? 'time' : 'value';
+		const [x0, x1] = [Math.min(xs[0], xs[1]), Math.max(xs[0], xs[1])];
+		const [y0, y1] = [Math.min(ys[0], ys[1]), Math.max(ys[0], ys[1])];
+		// A perfectly straight drag draws a line, not a box; nothing can sit on it.
+		if (x0 === x1 || y0 === y1) {
+			if (chart) showBrushWindow(chart, brushWindow);
+			return;
+		}
+		// Drag edges land on arbitrary fractions; round to 1% of the box so the
+		// chips read "279 – 879", not "279.069767442 – 879.069767442".
+		const bound = (v: number, lo: number, hi: number, type: 'time' | 'value') => {
+			if (type === 'time') return timeAxisWallClock(v);
+			const step = Math.pow(10, Math.floor(Math.log10(Math.max(hi - lo, Number.EPSILON))) - 2);
+			return Number((Math.round(v / step) * step).toPrecision(12));
+		};
+		crossFilter.selectRanges([
+			{ from: bound(x0, x0, x1, axisType), to: bound(x1, x0, x1, axisType) },
+			{ column: boxY.alias, from: bound(y0, y0, y1, 'value'), to: bound(y1, y0, y1, 'value') }
+		]);
+	}
+
+	/** Modifier-click while a brushed range is active: stretch the range (or box) to reach the mark. */
+	function extendRangeTo(values: Record<string, unknown>): boolean {
+		if (!xColumnName || !crossFilter.peerRange) return false;
+		if (crossFilter.isSelected(values)) return true;
+		const yRange = boxY ? crossFilter.peerRanges.get(boxY.alias) : undefined;
+		if (boxY && yRange) {
+			// A box grows just enough to reach the point; its other edges stay put.
+			const grow = (range: { from: unknown; to: unknown }, v: unknown) => {
+				const [lo, hi, p] = [range.from, range.to, normalizeCrossFilterScalar(v)];
+				if (typeof p !== 'number' && typeof p !== 'string') return undefined;
+				return {
+					from: compareScalars(p, lo as string | number) < 0 ? p : lo,
+					to: compareScalars(p, hi as string | number) > 0 ? p : hi
+				};
+			};
+			const x = grow(crossFilter.peerRange, values[xColumnName]);
+			const y = grow(yRange, values[boxY.alias]);
+			if (!x || !y) return false;
+			crossFilter.selectRanges([{ ...x }, { column: boxY.alias, ...y }]);
+			return true;
+		}
+		const inRange = allRows().filter((row) => crossFilter.isSelected(row));
+		selectSpans([...inRange, values]);
+		return true;
+	}
+
+	const activateBrush = (c: EChartsInstance) => activateCrossFilterBrush(c, brushShape);
+	const afterOptionsApplied = (c: EChartsInstance) => {
+		if (brushSelect) {
+			activateBrush(c);
+			showBrushWindow(c, brushWindow);
+		}
+		if (crossFilter.active) fadeCrossFilterHighlight(c);
+	};
 
 	// Raw shared context that children (SeriesModels) forward to buildChartSQLConfig
 	const sharedQueryContext = $derived.by(() => {
 		return {
-			tableExpressionName: tableName,
-			x,
-			// Author's explicit `x=` on the parent (before `inheritedX` folds in
-			// child #1's viewDate). Metric children need this to distinguish
-			// "user overrode the axis" from "just fell back to first child's
-			// time column": in the latter case a cross-base child should query
-			// its OWN viewDate, not child #1's.
-			explicitX: rawX,
-			point_title,
-			dateGrain: date_grain,
-			// Same story for grain — author's explicit `date_grain=` vs the
-			// inherited one from child #1's view.
-			filters: filterIds,
-			where,
-			dateRange: resolvedDateRange,
-			having,
-			qualify,
-			order,
-			x_sort,
-			limit,
+			...sqlContext,
 			queryDeps: {
 				connection,
 				filterContexts: [repeatFilters, pageFilters],
@@ -351,7 +647,6 @@
 				metricsCatalog
 			},
 			refreshInterval: props.refresh_interval,
-			firstDayOfWeek: projectSettings.first_day_of_week,
 			language: localeContext.language
 		};
 	});
@@ -362,20 +657,23 @@
 	setComboChartContext({
 		getSharedQueryContext: () => sharedQueryContext,
 		addSeries: (propsGetter) => {
-			const series = new SeriesModel(
+			const series: SeriesModel = new SeriesModel(
 				propsGetter,
 				yAxes,
 				() => sharedQueryContext,
 				metricsCatalog,
 				connection.dialect,
 				[repeatFilters, pageFilters],
-				inlineQueries
+				inlineQueries,
+				() => queryConfigForRole(seriesQueries, `series:${seriesInOrder.indexOf(series)}`),
+				crossFilter
 			);
 			Object.values(yAxes).forEach((axisModel) => axisModel.addSeries(series));
 
 			seriesInOrder.push(series);
 
 			const removeSeries = () => {
+				series.crossFilter?.release();
 				Object.values(yAxes).forEach((axisModel) => axisModel.removeSeries(series));
 
 				const index = seriesInOrder.indexOf(series);
@@ -418,7 +716,8 @@
 			};
 			return { referencePoint, removeReferencePoint };
 		},
-		registerChildError: (getError) => childErrors.register(getError)
+		registerChildError: (getError) => childErrors.register(getError),
+		crossFilter
 	});
 
 	// === VARIABLE INTERPOLATION ===
@@ -523,6 +822,8 @@
 			result: combinedQueryResult,
 			loading: loading,
 			refreshing: refreshing,
+			// Without it the wrapper would read a failed series as an empty cross-filter selection
+			error: firstChildError,
 			sql: combinedSql
 		} as unknown as Parameters<typeof queryInfoContext.registerQuery>[2];
 
@@ -619,7 +920,11 @@
 
 	const seriesComputed = $derived.by(() => {
 		if (!xColumnName) {
-			return { options: [...referencesSeries], modelByIndex: [] as (SeriesModel | undefined)[] };
+			return {
+				options: [...referencesSeries],
+				modelByIndex: [] as (SeriesModel | undefined)[],
+				visualMaps: [] as VisualMapComponentOption[]
+			};
 		}
 
 		// Track cumulative series count for color palette indexing
@@ -678,10 +983,31 @@
 			applyLineMarkerVisibility(s);
 		}
 
-		return { options: [...dataSeries, ...referencesSeries], modelByIndex };
+		let visualMaps: VisualMapComponentOption[] = [];
+		if (crossFilter.hasPeerSelection) {
+			const isSelected = (row: DataPoint) => crossFilter.isSelected(row as Record<string, unknown>);
+			const axisType = xAxisOptions.type;
+			const shadeLines = axisType === 'time' || axisType === 'value';
+			applyCrossFilterHighlight(dataSeries, getSeriesSourceRows, isSelected, {
+				skipLines: shadeLines
+			});
+			if (shadeLines) {
+				// A brushed range shades exactly its window, so the band and the box agree.
+				visualMaps = crossFilterLineVisualMaps(
+					dataSeries,
+					getSeriesSourceRows,
+					isSelected,
+					axisType,
+					brushWindow?.x
+				);
+			}
+		}
+
+		return { options: [...dataSeries, ...referencesSeries], modelByIndex, visualMaps };
 	});
 
 	const seriesOptions = $derived(seriesComputed.options);
+	const crossFilterVisualMaps = $derived(seriesComputed.visualMaps);
 	const seriesModelBySeriesIndex = $derived(seriesComputed.modelByIndex);
 	const hasDataLabels = $derived(
 		seriesOptions.some((series) => 'label' in series && series.label?.show)
@@ -945,7 +1271,11 @@
 			orient: 'horizontal',
 			top: '0%'
 		},
-		xAxis: xAxisOptions,
+		xAxis:
+			crossFilter.canSelect && !continuousX
+				? { ...xAxisOptions, triggerEvent: true }
+				: xAxisOptions,
+		...(brushSelect ? crossFilterBrushOptions(brushShape) : {}),
 		animation: true,
 		animationDuration: 800,
 		animationEasing: 'cubicInOut',
@@ -967,6 +1297,7 @@
 			{},
 			chartOptions,
 			{ series: seriesOptions, yAxis: yAxisOptions },
+			crossFilterVisualMaps.length > 0 ? { visualMap: crossFilterVisualMaps } : {},
 			props.echarts_options ?? {}
 		);
 	});
@@ -1080,7 +1411,7 @@
 
 	// Activate zoom mode automatically
 	$effect(() => {
-		if (!chart || !zoom) {
+		if (!chart || !zoomActive) {
 			return () => {};
 		}
 
@@ -1110,7 +1441,7 @@
 	// connect propagates absolute dataZoom; re-emit y as a percentage so each linked chart
 	// zooms to its own scale, not this one's y-range (x left absolute → same dates).
 	$effect(() => {
-		if (!chart || !zoom || !props.connect_group) return () => {};
+		if (!chart || !zoomActive || !props.connect_group) return () => {};
 
 		const normalizeY = () => {
 			if (normalizingZoom || !isZoomSource || !chart) return;
@@ -1145,7 +1476,8 @@
 	});
 
 	function handlePointerDown(e: MouseEvent | TouchEvent) {
-		if (!zoom) return;
+		brushArmed = brushSelect;
+		if (!zoomActive) return;
 		const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
 		const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
 		mouseDownPos = { x: clientX, y: clientY };
@@ -1153,7 +1485,9 @@
 	}
 
 	function handlePointerUp(e: MouseEvent | TouchEvent) {
-		if (!zoom || !chart || !mouseDownPos) return;
+		// A click with no drag fires no brushEnd; disarm after this mouseup's own brushEnd (a document listener) has run.
+		if (brushArmed) setTimeout(() => (brushArmed = false), 0);
+		if (!zoomActive || !chart || !mouseDownPos) return;
 		const clientX = 'changedTouches' in e ? e.changedTouches[0].clientX : e.clientX;
 		const clientY = 'changedTouches' in e ? e.changedTouches[0].clientY : e.clientY;
 
@@ -1184,16 +1518,24 @@
 	{#if title || subtitle}
 		<ComponentTitle {title} {subtitle} {info} {info_link} {info_link_title} />
 	{/if}
-	<!-- more semantically correct to use a button here?-->
+	<!-- With cross-filtering, Escape after a click would otherwise ring the whole chart. -->
 	<button
 		class="relative z-0 flex min-h-0 flex-1 cursor-default flex-col justify-end"
-		onmousedown={zoom ? handlePointerDown : undefined}
-		onmouseup={zoom ? handlePointerUp : undefined}
-		ontouchstart={zoom ? handlePointerDown : undefined}
-		ontouchend={zoom ? handlePointerUp : undefined}
+		class:outline-none={crossFilter.active}
+		class:select-none={brushSelect}
+		tabindex={crossFilter.active ? -1 : undefined}
+		onmousedown={zoom || brushSelect ? handlePointerDown : undefined}
+		onmouseup={zoom || brushSelect ? handlePointerUp : undefined}
+		ontouchstart={zoom || brushSelect ? handlePointerDown : undefined}
+		ontouchend={zoom || brushSelect ? handlePointerUp : undefined}
 	>
 		{#if chart && legend && legend_location === 'top'}
-			<CustomLegend chartInstance={chart} />
+			<CustomLegend
+				chartInstance={chart}
+				onSelect={legendSelect}
+				isSelected={legendIsSelected}
+				hasSelection={crossFilter.hasPeerSelection}
+			/>
 		{/if}
 
 		<ECharts
@@ -1204,13 +1546,23 @@
 				: undefined}
 			options={stableOptions}
 			group={props.connect_group}
+			onSeriesClick={crossFilter.canSelect ? handleSeriesClick : undefined}
+			onAxisClick={crossFilter.canSelect ? handleAxisClick : undefined}
+			onBlankClick={crossFilter.canSelect ? handleBlankClick : undefined}
+			onBrushEnd={brushSelect ? handleBrushEnd : undefined}
+			onOptionsApplied={brushSelect || crossFilter.active ? afterOptionsApplied : undefined}
 			onExtraHeightChange={(extraHeight) => {
 				xAxisExtraHeight = extraHeight;
 			}}
 		/>
 
 		{#if chart && legend && legend_location === 'bottom'}
-			<CustomLegend chartInstance={chart} />
+			<CustomLegend
+				chartInstance={chart}
+				onSelect={legendSelect}
+				isSelected={legendIsSelected}
+				hasSelection={crossFilter.hasPeerSelection}
+			/>
 		{/if}
 
 		{#if loading}
