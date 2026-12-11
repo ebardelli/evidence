@@ -4,12 +4,14 @@
 	import { setRendererContext } from './renderer-context';
 	import { registerRendererOutline, registerRendererPageFilters } from './tree-registry';
 	import { page } from '$app/state';
+	import CrossFilterBar from '../../cross-filter/CrossFilterBar.svelte';
 	import { resolveOutline } from '../../print-outline/resolve-outline';
 	import { getPageFiltersContext } from '../../page-filters-context';
 	import { getInlineQueriesContext } from '../common/inline-queries';
 	import { getConnectionRegistryOptional } from '../../connection/context';
 	import { getProjectSettingsContext } from '../../project-settings.context';
 	import { connectionForReferenceString } from '../common/connection-for-attributes';
+	import { getLocaleContext } from '../../locale/locale.context.svelte';
 
 	type Props = {
 		tree: RenderableTreeNode;
@@ -23,6 +25,7 @@
 	const inlineQueries = getInlineQueriesContext();
 	const connections = getConnectionRegistryOptional();
 	const projectSettings = getProjectSettingsContext();
+	const locale = getLocaleContext();
 
 	$effect(() => {
 		if (!rootEl) return;
@@ -38,7 +41,8 @@
 					defaultConnection: connections.default,
 					connectionFor: (data) =>
 						connections.get(data ? connectionForReferenceString(data, inlineQueries) : undefined),
-					projectSettings
+					projectSettings,
+					formatValue: locale.formatValue
 				},
 				mode
 			)
@@ -76,4 +80,6 @@
 	bind:this={rootEl}
 >
 	<Recursive treeNode={tree} {validationErrors} />
+	<!-- Inside the content box, like filter_bar, so its sticky range is the whole report. -->
+	<CrossFilterBar />
 </div>
